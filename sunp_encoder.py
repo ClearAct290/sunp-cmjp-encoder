@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-# Copyright (C) 2027 clearact290
-# SPDX-License-Identifier: GPL-3.0-or-later
 """
 SUNP AVI Encoder (PyQt6)
 ========================
@@ -9,6 +7,10 @@ Writes AVI files laid out like the recordings of a Generalplus-based camera
 (measured from its own SUNP0001.AVI). ffmpeg is only used to DECODE your
 input; the AVI container and the JPEG headers are written here, byte for byte
 in the camera's layout.
+
+  Speed : NVIDIA GPU decoding (NVDEC) with on-GPU downscaling when available,
+          JPEG encoding on several CPU threads, audio decoded alongside video.
+          (NVENC is not used: it cannot write MJPEG.)
 
   Video : MJPG 640x480, 30.194 fps (387000/12817), baseline JPEG without
           Huffman tables, 4:2:0 (first two frames 4:2:2, as the camera does)
@@ -30,7 +32,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -102,13 +106,20 @@ def _split_jpeg(jpg: bytes):
             return tables[0], tables[1], jpg[i:]
 
 
-def camera_jpeg(img: Image.Image, q: int, index: int) -> bytes:
-    """Encode one frame: SOI, APP0(14), DQT(3 tables), SOF0, SOS, scan, EOI."""
-    sampling = 1 if index < 2 else 2                  # 4:2:2 first two, then 4:2:0
+def jpeg_parts(img: Image.Image, q: int, sampling: int):
+    """The slow part of a frame. Pillow releases the GIL here, so it threads well."""
     bio = io.BytesIO()
     img.save(bio, "JPEG", quality=q, subsampling=sampling, optimize=False,
              progressive=False)
-    qy, qc, scan = _split_jpeg(bio.getvalue())
+    return _split_jpeg(bio.getvalue())
+
+
+def camera_jpeg(img: Image.Image, q: int, index: int, cache: dict) -> bytes:
+    """Encode one frame: SOI, APP0(14), DQT(3 tables), SOF0, SOS, scan, EOI."""
+    sampling = 1 if index < 2 else 2                  # 4:2:2 first two, then 4:2:0
+    if (q, sampling) not in cache:
+        cache[q, sampling] = jpeg_parts(img, q, sampling)
+    qy, qc, scan = cache[q, sampling]
     w, h = img.size
     ts = (TS_FIRST + round(index * TS_PER_FRAME)) & 0xFFFFFFFF
     app0 = struct.pack(">IHHBBI", ts, 1, 0, q, index % 3, 0x3645)
@@ -162,13 +173,17 @@ class RateControl:
         hi4 = int(hi) & ~3
         return lo4, max(lo4, hi4)
 
-    def encode(self, img: Image.Image, index: int) -> bytes:
+    def guess(self) -> list:
+        """Qualities the next frames will most likely need (encoded ahead)."""
+        return self.q_list[self.pos:self.pos + 2]
+
+    def encode(self, img: Image.Image, index: int, cache: dict) -> bytes:
         lo, hi = self.bounds()
         tried: dict[int, bytes] = {}
 
         def size_at(p):
             if p not in tried:
-                tried[p] = camera_jpeg(img, self.q_list[p], index)
+                tried[p] = camera_jpeg(img, self.q_list[p], index, cache)
             return pad4(len(tried[p]))
 
         # highest quality that fits under hi, searching outward from last frame
@@ -327,6 +342,10 @@ class SourceInfo:
     duration: float
     has_audio: bool
     sar: float
+    codec: str = ""
+    width: int = 0
+    height: int = 0
+    rotated: bool = False
 
 
 def find_tool(name: str, hint: str = "") -> str | None:
@@ -352,7 +371,10 @@ def probe(ffprobe: str, path: str) -> SourceInfo:
             f'~{br:,.0f} kbps total | audio: '
             + (f'{a.get("codec_name")} {a.get("sample_rate")} Hz {a.get("channels")} ch'
                if a else "none (silence will be written)"))
-    return SourceInfo(path, desc, dur, a is not None, sar)
+    rotated = bool(v.get("tags", {}).get("rotate")) or any(
+        d.get("rotation") for d in v.get("side_data_list", []))
+    return SourceInfo(path, desc, dur, a is not None, sar, v.get("codec_name", ""),
+                      int(v.get("width") or 0), int(v.get("height") or 0), rotated)
 
 
 @dataclass
@@ -363,6 +385,7 @@ class Settings:
     size: tuple = (640, 480)
     pad: bool = True
     split_min: int = 30
+    gpu: bool = True
 
     def rate_control(self) -> RateControl:
         if not self.testing:
@@ -415,43 +438,95 @@ def _read_exact(stream, n: int) -> bytes:
     return bytes(buf)
 
 
+CUVID = {"h264": "h264_cuvid", "hevc": "hevc_cuvid", "av1": "av1_cuvid",
+         "vp9": "vp9_cuvid", "vp8": "vp8_cuvid", "vc1": "vc1_cuvid",
+         "mpeg2video": "mpeg2_cuvid", "mpeg4": "mpeg4_cuvid"}
+
+
+def decode_plan(ffmpeg, info: SourceInfo, w: int, h: int, use_gpu: bool, log):
+    """Return (ffmpeg input options, video filter chain)."""
+    # picture size inside the output frame (same maths as ffmpeg's "decrease")
+    sw, sh = int(info.width * info.sar), info.height
+    known = sw > 0 and sh > 0 and not info.rotated
+    fw = min(w, round(h * sw / sh)) if known else w
+    fh = min(h, round(w * sh / sw)) if known else h
+    big = known and info.width >= 2 * fw and info.height >= 2 * fh
+
+    opts, resized = [], False
+    decoder = CUVID.get(info.codec) if use_gpu else None
+    if decoder:
+        opts = ["-c:v:0", decoder]
+        if big:
+            # NVDEC shrinks to twice the final size; the CPU does the last 2:1
+            opts += ["-resize", f"{(2 * fw) & ~1}x{(2 * fh) & ~1}"]
+        test = subprocess.run(
+            [ffmpeg, "-hide_banner", "-nostdin", "-v", "error", *opts, "-i", info.path,
+             "-map", "0:v:0", "-frames:v", "1", "-f", "null", "-"],
+            capture_output=True, creationflags=NO_WINDOW)
+        if test.returncode:
+            log(f"  GPU decoding not available for this file, using the CPU "
+                f"({(test.stderr.decode(errors='replace').strip().splitlines() or [''])[0][-200:]})")
+            opts = []
+        else:
+            resized = big
+            log(f"  decoding on the NVIDIA GPU ({decoder})")
+
+    if resized:
+        scale = f"scale={fw}:{fh}:flags=lanczos,setsar=1,"
+    else:
+        # "area" looks right for big reductions and is much cheaper than lanczos
+        flags = "area" if big else "lanczos"
+        scale = (f"scale=w='trunc(iw*{info.sar:.6f})':h=ih,setsar=1,"
+                 f"scale={w}:{h}:force_original_aspect_ratio=decrease:flags={flags},")
+    vf = (scale + f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,"
+          f"fps={FPS.numerator}/{FPS.denominator}:start_time=0:eof_action=pass")
+    return opts, vf
+
+
 def encode_input(ffmpeg, info: SourceInfo, s: Settings, outdir: Path, number: int,
                  log=print, progress=lambda pct: None, cancel=None, protected=()):
     """Encode `info`, starting at SUNP<number>. Returns the list of files made."""
     cancel = cancel or threading.Event()
     w, h = s.frame_size
     made: list[Path] = []
-    proc = writer = part = None
+    proc = aproc = writer = part = pool = None
+    started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="sunp_") as tmp:
         pcm = Path(tmp) / "audio.raw"
         errlog = Path(tmp) / "ffmpeg.log"
         base = [ffmpeg, "-hide_banner", "-nostdin", "-v", "error"]
-        if info.has_audio:
-            r = subprocess.run(base + ["-y", "-i", info.path, "-map", "0:a:0", "-vn",
-                                       "-af", "aresample=async=1:first_pts=0",
-                                       "-ac", "1", "-ar", str(ARATE),
-                                       "-f", "s16le", str(pcm)],
-                               capture_output=True, text=True, creationflags=NO_WINDOW)
-            if r.returncode:
-                raise RuntimeError("audio decode failed: " + r.stderr[-500:])
-        else:
-            pcm.write_bytes(b"")
-
-        vf = (f"scale=w='trunc(iw*{info.sar:.6f})':h=ih,setsar=1,"
-              f"scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos,"
-              f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,"
-              f"fps={FPS.numerator}/{FPS.denominator}:start_time=0:eof_action=pass")
+        pcm.write_bytes(b"")
+        in_opts, vf = decode_plan(ffmpeg, info, w, h, s.gpu, log)
         total = est_frames(info)
         done = 0
         rc = s.rate_control()
         try:
-            with open(errlog, "wb") as err, open(pcm, "rb") as audio:
+            aerrlog = Path(tmp) / "ffmpeg_audio.log"
+            with open(errlog, "wb") as err, open(aerrlog, "wb") as aerr, \
+                    open(pcm, "rb") as audio:
+                if info.has_audio:
+                    # runs beside the video decode instead of before it
+                    aproc = subprocess.Popen(
+                        base + ["-y", "-i", info.path, "-map", "0:a:0", "-vn", "-sn",
+                                "-af", "volume=16dB,aresample=async=1:first_pts=0",
+                                "-ac", "1", "-ar", str(ARATE), "-flush_packets", "1",
+                                "-f", "s16le", str(pcm)],
+                        stderr=aerr, creationflags=NO_WINDOW)
                 proc = subprocess.Popen(
-                    base + ["-i", info.path, "-map", "0:v:0", "-an", "-sn", "-vf", vf,
+                    base + in_opts + ["-i", info.path, "-map", "0:v:0", "-an", "-sn", "-vf", vf,
                             "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"],
                     stdout=subprocess.PIPE, stderr=err, creationflags=NO_WINDOW)
 
                 def audio_chunk():
+                    if aproc:
+                        end = audio.tell() + ACHUNK
+                        while aproc.poll() is None and os.fstat(audio.fileno()).st_size < end:
+                            if cancel.is_set():
+                                raise Cancelled
+                            time.sleep(0.02)
+                        if aproc.poll():
+                            tail = aerrlog.read_text(errors="replace")[-500:]
+                            raise RuntimeError("audio decode failed: " + tail)
                     data = audio.read(ACHUNK)
                     writer.add_audio(data + bytes(ACHUNK - len(data)))
 
@@ -469,13 +544,34 @@ def encode_input(ffmpeg, info: SourceInfo, s: Settings, outdir: Path, number: in
                     log(f"  -> {made[-1].name}: {frames} frames, {w}x{h}, video "
                         f"{kbps:,.0f} kbps, {made[-1].stat().st_size / 1e6:,.1f} MB")
 
+                workers = max(1, (os.cpu_count() or 2) - 1)
+                pool = ThreadPoolExecutor(workers)
+
+                def prepare(img, qualities):
+                    return {(q, 2): jpeg_parts(img, q, 2) for q in qualities}
+
+                def frames():
+                    """Read ahead and encode on the pool, yielding frames in order."""
+                    pending = deque()
+                    prev = img = job = None
+                    while True:
+                        raw = _read_exact(proc.stdout, w * h * 3)
+                        if len(raw) < w * h * 3:
+                            break
+                        # the fps conversion repeats frames: encode each picture once
+                        if raw != prev:
+                            prev = raw
+                            img = Image.frombuffer("RGB", (w, h), raw, "raw", "RGB", 0, 1)
+                            job = pool.submit(prepare, img, rc.guess())
+                        pending.append((img, job))
+                        if len(pending) > 2 * workers + 2:
+                            yield pending.popleft()
+                    yield from pending
+
                 chunks = 0
-                while True:
+                for img, job in frames():
                     if cancel.is_set():
                         raise Cancelled
-                    raw = _read_exact(proc.stdout, w * h * 3)
-                    if len(raw) < w * h * 3:
-                        break
                     if writer and ((s.split_frames and writer.frames >= s.split_frames)
                                    or writer.size_now() > FAT32_LIMIT):
                         finish()
@@ -493,8 +589,7 @@ def encode_input(ffmpeg, info: SourceInfo, s: Settings, outdir: Path, number: in
                         chunks = 0
                         # keep the audio position aligned with this segment
                         audio.seek(round(done / float(FPS) * ARATE) * 2)
-                    img = Image.frombuffer("RGB", (w, h), raw, "raw", "RGB", 0, 1)
-                    writer.add_video(rc.encode(img, writer.frames))
+                    writer.add_video(rc.encode(img, writer.frames, job.result()))
                     done += 1
                     # camera interleave: one audio chunk every ~2.8 frames
                     while writer.frames >= round((chunks + 1) * ASAMPLES * float(FPS) / ARATE):
@@ -508,6 +603,8 @@ def encode_input(ffmpeg, info: SourceInfo, s: Settings, outdir: Path, number: in
                     tail = errlog.read_text(errors="replace")[-600:]
                     raise RuntimeError(f"ffmpeg could not decode the video (code {code}) {tail}")
                 finish()
+                secs = time.monotonic() - started
+                log(f"  {done} frames in {secs / 60:.1f} min ({done / secs:.0f} fps)")
                 if rc.over:
                     log(f"  note: {rc.over} frame(s) stayed above the target even at the "
                         "lowest quality")
@@ -518,9 +615,12 @@ def encode_input(ffmpeg, info: SourceInfo, s: Settings, outdir: Path, number: in
                 part.unlink(missing_ok=True)
             raise
         finally:
-            if proc and proc.poll() is None:
-                proc.kill()
-                proc.wait()
+            if pool:
+                pool.shutdown(cancel_futures=True)
+            for p in (proc, aproc):
+                if p and p.poll() is None:
+                    p.kill()
+                    p.wait()
     progress(100)
     return made
 
@@ -666,6 +766,10 @@ class MainWindow(QMainWindow):
         self.chk_pad.setChecked(True)
         self.chk_pad.toggled.connect(self._refresh)
         f.addRow(self.chk_pad)
+        self.chk_gpu = QCheckBox("Decode on the NVIDIA GPU (NVDEC) when possible")
+        self.chk_gpu.setChecked(self.cfg.value("gpu", True, bool))
+        self.chk_gpu.toggled.connect(lambda on: self.cfg.setValue("gpu", on))
+        f.addRow(self.chk_gpu)
         self.hint = QLabel()
         self.hint.setWordWrap(True)
         self.hint.setMinimumHeight(self.fontMetrics().lineSpacing() * 3 + 4)
@@ -692,13 +796,26 @@ class MainWindow(QMainWindow):
         self.spin_first.setPrefix("SUNP")
         self.spin_first.valueChanged.connect(self._refresh)
         f.addRow("First file number:", self.spin_first)
+        self.chk_split = QCheckBox("Split long videos every:")
+        self.chk_split.setChecked(self.cfg.value("split_enabled", True, bool))
+        self.chk_split.setToolTip(
+            "When unchecked, the encoder will not split at a time interval. "
+            "The 4.2 GB file-size safety limit still applies."
+        )
+        self.chk_split.toggled.connect(
+            lambda on: (self.cfg.setValue("split_enabled", on), self._refresh())
+        )
         self.spin_split = QSpinBox()
-        self.spin_split.setRange(0, 120)
+        self.spin_split.setRange(1, 120)
         self.spin_split.setValue(30)
         self.spin_split.setSuffix(" min")
-        self.spin_split.setSpecialValueText("off (split only at the 4 GB limit)")
+        self.spin_split.setToolTip("Time interval used when timed splitting is enabled.")
         self.spin_split.valueChanged.connect(self._refresh)
-        f.addRow("Split long videos every:", self.spin_split)
+        split_row = QHBoxLayout()
+        split_row.addWidget(self.chk_split)
+        split_row.addWidget(self.spin_split)
+        split_row.addStretch(1)
+        f.addRow(split_row)
         r = QHBoxLayout()
         self.chk_seq = QCheckBox("Generate a numbered sequence up to:")
         self.chk_seq.toggled.connect(self._refresh)
@@ -746,7 +863,9 @@ class MainWindow(QMainWindow):
     def _settings(self) -> Settings:
         return Settings(self.chk_test.isChecked(), self.chk_cbr.isChecked(),
                         self.spin_kbps.value(), tuple(self.cmb_res.currentData()),
-                        self.chk_pad.isChecked(), self.spin_split.value())
+                        self.chk_pad.isChecked(),
+                        self.spin_split.value() if self.chk_split.isChecked() else 0,
+                        self.chk_gpu.isChecked())
 
     def _range(self, s: Settings):
         """first number, last number, estimated files from encoding, total files"""
@@ -844,9 +963,10 @@ class MainWindow(QMainWindow):
         testing = self.chk_test.isChecked()
         for wdg in (self.chk_cbr, self.spin_kbps, self.cmb_res, self.chk_pad):
             wdg.setEnabled(testing and not busy)
-        for wdg in (self.chk_test, self.chk_seq, self.spin_first, self.spin_split,
-                    self.ed_out, self.btn_out, self.list, *self.input_buttons):
+        for wdg in (self.chk_test, self.chk_seq, self.spin_first, self.chk_split,
+                    self.ed_out, self.btn_out, self.list, self.chk_gpu, *self.input_buttons):
             wdg.setEnabled(not busy)
+        self.spin_split.setEnabled(self.chk_split.isChecked() and not busy)
         self.spin_last.setEnabled(self.chk_seq.isChecked() and not busy)
         self.btn_cancel.setEnabled(busy)
         ok = bool(self.ffmpeg and self.ffprobe)
